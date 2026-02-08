@@ -11,6 +11,8 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 import math
 from copy import deepcopy
 import tempfile
+import shutil
+import subprocess
 import traceback
 import re
 import random
@@ -432,10 +434,14 @@ class AceStepHandler:
             self.quantization = quantization
             if self.quantization is not None:
                 assert compile_model, "Quantization requires compile_model to be True"
-                try:
-                    import torchao
-                except ImportError:
-                    raise ImportError("torchao is required for quantization but is not installed. Please install torchao to use quantization features.")
+                if device == "mps":
+                    logger.warning("[initialize_service] Quantization on MPS is unstable; disabling quantization.")
+                    self.quantization = None
+                if self.quantization is not None:
+                    try:
+                        import torchao
+                    except ImportError:
+                        raise ImportError("torchao is required for quantization but is not installed. Please install torchao to use quantization features.")
                 
 
             # Auto-detect project root (independent of passed project_root parameter)
@@ -706,6 +712,36 @@ class AceStepHandler:
         except Exception:
             target_type = "cpu" if str(target_device) == "cpu" else "cuda"
         return tensor.device.type == target_type
+
+    def _get_device_type(self, device: Optional[Union[str, torch.device]] = None) -> str:
+        """Normalize device string/object to canonical type name."""
+        resolved = device or self.device
+        if isinstance(resolved, torch.device):
+            return resolved.type
+        try:
+            return torch.device(str(resolved)).type
+        except Exception:
+            return str(resolved).split(":")[0].lower()
+
+    def _synchronize_device(self, device: Optional[Union[str, torch.device]] = None):
+        """Synchronize backend operations if supported by the device type."""
+        device_type = self._get_device_type(device)
+        if device_type == "cuda" and torch.cuda.is_available():
+            torch.cuda.synchronize()
+        elif device_type == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
+            torch.xpu.synchronize()
+        elif device_type == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "synchronize"):
+            torch.mps.synchronize()
+
+    def _empty_device_cache(self, device: Optional[Union[str, torch.device]] = None):
+        """Clear backend cache if supported by the device type."""
+        device_type = self._get_device_type(device)
+        if device_type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        elif device_type == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
+            torch.xpu.empty_cache()
+        elif device_type == "mps" and hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+            torch.mps.empty_cache()
     
     def _ensure_silence_latent_on_device(self):
         """Ensure silence_latent is on the correct device (self.device)."""
@@ -900,6 +936,67 @@ class AceStepHandler:
         except Exception as e:
             logger.exception("[process_target_audio] Error processing target audio")
             return None
+
+    def _load_audio_file(self, audio_file) -> Tuple[torch.Tensor, int]:
+        """
+        Load audio file with robust backend fallback.
+
+        Priority:
+        1) soundfile (avoids torchaudio/torchcodec runtime coupling)
+        2) ffmpeg -> temporary wav -> soundfile (for formats libsndfile can't decode)
+        3) torchaudio.load (last resort)
+        """
+        # Resolve file path from possible file-like object
+        if hasattr(audio_file, "name") and isinstance(audio_file.name, str):
+            audio_path = audio_file.name
+        else:
+            audio_path = str(audio_file)
+
+        # Try soundfile first
+        try:
+            audio_np, sr = sf.read(audio_path, dtype="float32")
+            if audio_np.ndim == 1:
+                audio = torch.from_numpy(audio_np).unsqueeze(0)  # [1, samples]
+            else:
+                audio = torch.from_numpy(audio_np.T)  # [channels, samples]
+            return audio, int(sr)
+        except Exception as sf_err:
+            logger.warning(f"[_load_audio_file] soundfile load failed: {sf_err}")
+
+        # Fallback 2: decode with ffmpeg and read back via soundfile.
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin is not None:
+            try:
+                with tempfile.TemporaryDirectory(prefix="acestep_load_audio_") as tmpdir:
+                    tmp_wav = os.path.join(tmpdir, "decoded.wav")
+                    cmd = [
+                        ffmpeg_bin,
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        audio_path,
+                        "-f",
+                        "wav",
+                        tmp_wav,
+                    ]
+                    proc = subprocess.run(cmd, capture_output=True, text=True)
+                    if proc.returncode != 0:
+                        raise RuntimeError((proc.stderr or "").strip() or f"ffmpeg exited with code {proc.returncode}")
+
+                    audio_np, sr = sf.read(tmp_wav, dtype="float32")
+                    if audio_np.ndim == 1:
+                        audio = torch.from_numpy(audio_np).unsqueeze(0)  # [1, samples]
+                    else:
+                        audio = torch.from_numpy(audio_np.T)  # [channels, samples]
+                    return audio, int(sr)
+            except Exception as ffmpeg_err:
+                logger.warning(f"[_load_audio_file] ffmpeg decode fallback failed: {ffmpeg_err}")
+
+        # Fallback 3: torchaudio (may require torchcodec runtime support)
+        audio, sr = torchaudio.load(audio_path)
+        return audio, int(sr)
     
     def _parse_audio_code_string(self, code_str: str) -> List[int]:
         """Extract integer audio codes from prompt tokens like <|audio_code_123|>.
@@ -1655,7 +1752,7 @@ class AceStepHandler:
             
         try:
             # Load audio file
-            audio, sr = torchaudio.load(audio_file)
+            audio, sr = self._load_audio_file(audio_file)
             
             logger.debug(f"[process_reference_audio] Reference audio shape: {audio.shape}")
             logger.debug(f"[process_reference_audio] Reference audio sample rate: {sr}")
@@ -1710,7 +1807,7 @@ class AceStepHandler:
             
         try:
             # Load audio file
-            audio, sr = torchaudio.load(audio_file)
+            audio, sr = self._load_audio_file(audio_file)
             
             # Normalize to stereo 48kHz
             audio = self._normalize_audio_to_stereo_48k(audio, sr)
